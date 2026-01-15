@@ -64,7 +64,13 @@ static enum resource_type connection_get_resource_type(struct connection *conn)
 struct connection *connection_create(int sockfd)
 {
 	/* TODO: Initialize connection structure on given socket. */
-	return NULL;
+	struct connection *conn = malloc(sizeof(*conn));
+	DIE(conn == NULL, "malloc");
+
+	memset(conn, 0, sizeof(*conn));
+	conn->sockfd = sockfd;
+	conn->state = STATE_INITIAL;
+	return conn;
 }
 
 void connection_start_async_io(struct connection *conn)
@@ -82,16 +88,33 @@ void connection_remove(struct connection *conn)
 void handle_new_connection(void)
 {
 	/* TODO: Handle a new connection request on the server socket. */
+	struct sockaddr_in addr;
+	socklen_t addrlen = sizeof(struct sockaddr_in);
+	int new_sockfd;
+	int rc;
+	int flags;
 
 	/* TODO: Accept new connection. */
+	new_sockfd = accept(listenfd, (struct sockaddr *)&addr, &addrlen);
+	DIE(new_sockfd < 0, "accept");
 
 	/* TODO: Set socket to be non-blocking. */
+	flags = fcntl(new_sockfd, F_GETFL, 0);
+	DIE(flags < 0, "fcntl-F_GETFL");
+
+	rc = fcntl(new_sockfd, F_SETFL, flags | O_NONBLOCK);
+	DIE(rc < 0, "fcntl-F_SETFL");
 
 	/* TODO: Instantiate new connection handler. */
+	struct connection *conn = connection_create(new_sockfd);
 
 	/* TODO: Add socket to epoll. */
+	rc = w_epoll_add_ptr_in(epollfd, new_sockfd, conn);
+	DIE(rc < 0, "w_epoll_add_ptr_in");
 
 	/* TODO: Initialize HTTP_REQUEST parser. */
+	http_parser_init(&conn->request_parser, HTTP_REQUEST);
+	conn->request_parser.data = conn;
 }
 
 void receive_data(struct connection *conn)
@@ -198,10 +221,16 @@ int main(void)
 	/* TODO: Initialize asynchronous operations. */
 
 	/* TODO: Initialize multiplexing. */
+	epollfd = w_epoll_create();
+	DIE(epollfd < 0, "w_epoll_create");
 
 	/* TODO: Create server socket. */
+	listenfd = tcp_create_listener(AWS_LISTEN_PORT, 128);
+	DIE(listenfd < 0, "tcp_create_listener");
 
 	/* TODO: Add server socket to epoll object*/
+	rc = w_epoll_add_fd_in(epollfd, listenfd);
+	DIE(rc < 0, "w_epoll_add_fd_in");
 
 	/* Uncomment the following line for debugging. */
 	// dlog(LOG_INFO, "Server waiting for connections on port %d\n", AWS_LISTEN_PORT);
@@ -211,11 +240,18 @@ int main(void)
 		struct epoll_event rev;
 
 		/* TODO: Wait for events. */
+		rc = w_epoll_wait_infinite(epollfd, &rev);
+		DIE(rc < 0, "w_epoll_wait_infinite");
 
 		/* TODO: Switch event types; consider
 		 *   - new connection requests (on server socket)
 		 *   - socket communication (on connection sockets)
 		 */
+		if (rev.data.fd == listenfd) {
+			handle_new_connection();
+		} else {
+			handle_client(rev.events, rev.data.ptr);
+		}
 	}
 
 	return 0;
