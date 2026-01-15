@@ -86,6 +86,7 @@ struct connection *connection_create(int sockfd)
 
 	memset(conn, 0, sizeof(*conn));
 	conn->sockfd = sockfd;
+	conn->fd = -1;
 	conn->state = STATE_INITIAL;
 	return conn;
 }
@@ -158,14 +159,18 @@ void receive_data(struct connection *conn)
 	if (bytes_received == 0) {
 		connection_remove(conn);
 	} else if (bytes_received < 0) {
-		if (errno != EAGAIN || errno != EWOULDBLOCK) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK) {
 			connection_remove(conn);
 		}
 	} else {
 		conn->recv_len += bytes_received;
-		rc = parse_header(conn);
-		if (rc == 0) {
-			rc = w_epoll_update_ptr_out(epollfd, conn->sockfd, conn);
+
+		if (strstr(conn->recv_buffer, "\r\n\r\n") != NULL) {
+			rc = parse_header(conn);
+			if (rc == 0) {
+				rc = w_epoll_update_ptr_out(epollfd, conn->sockfd, conn);
+				DIE(rc < 0, "w_epoll_update_ptr_out");
+			}
 		}
 	}
 }
@@ -229,7 +234,7 @@ int parse_header(struct connection *conn)
 		.on_message_complete = 0
 	};
 
-	size_t bytes_parsed = http_parser_execute(&conn->request_parser,
+	http_parser_execute(&conn->request_parser,
 			&settings_on_path,
 			conn->recv_buffer,
 			conn->recv_len);
@@ -282,9 +287,10 @@ int connection_send_data(struct connection *conn)
 			conn->send_len - conn->send_pos,
 			0);
 	if (bytes_sent < 0) {
-		if (errno != EAGAIN && errno != EWOULDBLOCK) {	
-			return -1;
+		if (errno == EAGAIN || errno == EWOULDBLOCK) {	
+			return 0;
 		}
+		return -1;
 	}
 
 	conn->send_pos += bytes_sent;
@@ -327,70 +333,75 @@ void handle_output(struct connection *conn)
 	int rc;
 	enum connection_state state;
 
-	switch (conn->state) {
-	case STATE_SENDING_HEADER:
-		if (conn->send_len == 0) {
-			connection_prepare_send_reply_header(conn);
-		}
-		rc = connection_send_data(conn);
-		if (rc < 0) {
-			connection_remove(conn);
-			return;
-		}
+	while (1) {
+		switch (conn->state) {
+		case STATE_SENDING_HEADER:
+			if (conn->send_len == 0) {
+				connection_prepare_send_reply_header(conn);
+			}
+			
+			rc = connection_send_data(conn);
+			if (rc < 0) {
+				connection_remove(conn);
+				return;
+			}
 
-		if (conn->send_pos == conn->send_len) {
+			if (conn->send_pos < conn->send_len) {
+				return;
+			}
+
 			conn->send_pos = 0;
 			conn->send_len = 0;
 			
 			if (conn->res_type == RESOURCE_TYPE_STATIC) {
 				conn->state = STATE_SENDING_DATA;
+				continue; 
 			} else if (conn->res_type == RESOURCE_TYPE_DYNAMIC) {
 				conn->state = STATE_ASYNC_ONGOING;
+				return;
 			}
-		}
-		break;
+			break;
 
-	case STATE_SENDING_404:
-		if (conn->send_len == 0) {
-			connection_prepare_send_404(conn);
-		}
-		rc = connection_send_data(conn);
-		if (rc < 0) {
-			connection_remove(conn);
+		case STATE_SENDING_404:
+			if (conn->send_len == 0) {
+				connection_prepare_send_404(conn);
+			}
+			rc = connection_send_data(conn);
+			if (rc < 0) {
+				connection_remove(conn);
+				return;
+			}
+			if (conn->send_pos == conn->send_len) {
+				connection_remove(conn);
+				return;
+			}
 			return;
-		}
 
-		if (conn->send_pos == conn->send_len) {
-			connection_remove(conn);
+		case STATE_SENDING_DATA:
+			state = connection_send_static(conn);
+			
+			if (state == STATE_DATA_SENT) {
+				connection_remove(conn);
+				return;
+			}
+			if (state == STATE_CONNECTION_CLOSED) {
+				connection_remove(conn);
+				return;
+			}
 			return;
-		}
-		break;
 
-	case STATE_SENDING_DATA:
-		state = connection_send_static(conn);
+		case STATE_ASYNC_ONGOING:
+			rc = connection_send_dynamic(conn);
+			if (rc < 0) {
+				connection_remove(conn);
+				return;
+			}
+			return;
 		
-		if (state == STATE_CONNECTION_CLOSED) {
-			connection_remove(conn);
-			return;
+		default:
+			ERR("Unexpected state\n");
+			exit(1);
 		}
-
-		if (state == STATE_DATA_SENT) {
-			connection_remove(conn);
-			return;
-		}
-		break;
-
-	case STATE_ASYNC_ONGOING:
-		rc = connection_send_dynamic(conn);
-		if (rc < 0) {
-			connection_remove(conn);
-			return;
-		}
-		break;
-	
-	default:
-		ERR("Unexpected state\n");
-		exit(1);
 	}
 }
 
@@ -403,13 +414,9 @@ void handle_client(uint32_t event, struct connection *conn)
 	if (event & (EPOLLHUP | EPOLLERR)) {
 		connection_remove(conn);
 		return;
-	}
-
-	if (event & EPOLLIN) {
+	} else if (event & EPOLLIN) {
 		receive_data(conn);
-	}
-
-	if (event & EPOLLOUT) {
+	} else if (event & EPOLLOUT) {
 		handle_output(conn);
 	}
 }
