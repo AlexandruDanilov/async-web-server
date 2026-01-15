@@ -45,11 +45,24 @@ static int aws_on_path_cb(http_parser *p, const char *buf, size_t len)
 static void connection_prepare_send_reply_header(struct connection *conn)
 {
 	/* TODO: Prepare the connection buffer to send the reply header. */
+	int n = snprintf(conn->send_buffer, sizeof(conn->send_buffer),
+			"HTTP/1.1 200 OK\r\n"
+			"Content-Length: %zu\r\n"
+			"Connection: close\r\n"
+			"\r\n",
+			conn->file_size);
+	conn->send_len = n;
 }
 
 static void connection_prepare_send_404(struct connection *conn)
 {
 	/* TODO: Prepare the connection buffer to send the 404 header. */
+	int n = snprintf(conn->send_buffer, sizeof(conn->send_buffer),
+			"HTTP/1.1 404 Not Found\r\n"
+			"Content-Length: 0\r\n"
+			"Connection: close\r\n"
+			"\r\n");
+	conn->send_len = n;
 }
 
 static enum resource_type connection_get_resource_type(struct connection *conn)
@@ -57,6 +70,10 @@ static enum resource_type connection_get_resource_type(struct connection *conn)
 	/* TODO: Get resource type depending on request path/filename. Filename should
 	 * point to the static or dynamic folder.
 	 */
+	if (strstr(conn->request_path, AWS_REL_STATIC_FOLDER))
+		return RESOURCE_TYPE_STATIC;
+	 else if (strstr(conn->request_path, AWS_REL_DYNAMIC_FOLDER))
+		return RESOURCE_TYPE_DYNAMIC;
 	return RESOURCE_TYPE_NONE;
 }
 
@@ -83,6 +100,16 @@ void connection_start_async_io(struct connection *conn)
 void connection_remove(struct connection *conn)
 {
 	/* TODO: Remove connection handler. */
+	if (conn->sockfd != -1) {
+		close(conn->sockfd);
+		conn->sockfd = -1;
+	}
+	if (conn->fd != -1) {
+		close(conn->fd);
+		conn->fd = -1;
+	}
+	conn->state = STATE_CONNECTION_CLOSED;
+	free(conn);
 }
 
 void handle_new_connection(void)
@@ -122,13 +149,60 @@ void receive_data(struct connection *conn)
 	/* TODO: Receive message on socket.
 	 * Store message in recv_buffer in struct connection.
 	 */
+	ssize_t bytes_received;
+	int rc;
+	bytes_received = recv(conn->sockfd,
+			conn->recv_buffer + conn->recv_len,
+			sizeof(conn->recv_buffer) - conn->recv_len,
+			0);
+	if (bytes_received == 0) {
+		connection_remove(conn);
+	} else if (bytes_received < 0) {
+		if (errno != EAGAIN || errno != EWOULDBLOCK) {
+			connection_remove(conn);
+		}
+	} else {
+		conn->recv_len += bytes_received;
+		rc = parse_header(conn);
+		if (rc == 0) {
+			rc = w_epoll_update_ptr_out(epollfd, conn->sockfd, conn);
+		}
+	}
 }
 
 int connection_open_file(struct connection *conn)
 {
 	/* TODO: Open file and update connection fields. */
+	struct stat st;
+	char *filename;
 
-	return -1;
+	conn->res_type = connection_get_resource_type(conn);
+	if (conn->res_type == RESOURCE_TYPE_NONE) {
+		return -1;
+	}
+
+	filename = conn->request_path;
+	if (filename[0] == '/') {
+		filename++;
+	}
+
+	conn->fd = open(filename, O_RDONLY);
+	if (conn->fd < 0) {
+		conn->state = STATE_SENDING_404;
+		return -1;
+	}
+
+	if (fstat(conn->fd, &st) < 0) {
+		close(conn->fd);
+		conn->fd = -1;
+		conn->state = STATE_SENDING_404;
+		return -1;
+	}
+
+	conn->file_size = st.st_size;
+
+
+	return 0;
 }
 
 void connection_complete_async_io(struct connection *conn)
@@ -154,13 +228,45 @@ int parse_header(struct connection *conn)
 		.on_headers_complete = 0,
 		.on_message_complete = 0
 	};
-	return 0;
+
+	size_t bytes_parsed = http_parser_execute(&conn->request_parser,
+			&settings_on_path,
+			conn->recv_buffer,
+			conn->recv_len);
+
+	if (conn->have_path) {
+		if (connection_open_file(conn) < 0) {
+			conn->state = STATE_SENDING_404;
+			return 0;
+		} else {
+			conn->state = STATE_SENDING_HEADER;
+			return 0;
+		}
+	}
+	return -1;
 }
 
 enum connection_state connection_send_static(struct connection *conn)
 {
 	/* TODO: Send static data using sendfile(2). */
-	return STATE_NO_STATE;
+	ssize_t bytes_sent;
+	
+	bytes_sent = sendfile(conn->sockfd, conn->fd, 
+						  (off_t *)&conn->file_pos, 
+						  conn->file_size - conn->file_pos);
+
+	if (bytes_sent < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			return STATE_SENDING_DATA;
+		}
+		return STATE_CONNECTION_CLOSED;
+	}
+
+	if (conn->file_pos == conn->file_size) {
+		return STATE_DATA_SENT;
+	}
+
+	return STATE_SENDING_DATA;
 }
 
 int connection_send_data(struct connection *conn)
@@ -169,7 +275,25 @@ int connection_send_data(struct connection *conn)
 	/* TODO: Send as much data as possible from the connection send buffer.
 	 * Returns the number of bytes sent or -1 if an error occurred
 	 */
-	return -1;
+	ssize_t bytes_sent;
+
+	bytes_sent = send(conn->sockfd,
+			conn->send_buffer + conn->send_pos,
+			conn->send_len - conn->send_pos,
+			0);
+	if (bytes_sent < 0) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK) {	
+			return -1;
+		}
+	}
+
+	conn->send_pos += bytes_sent;
+
+	if (conn->send_pos == conn->send_len) {
+		return 0;
+	}
+
+	return 1;
 }
 
 
@@ -200,7 +324,70 @@ void handle_output(struct connection *conn)
 	 * completion of an asynchronous I/O operation or invalid requests.
 	 */
 
+	int rc;
+	enum connection_state state;
+
 	switch (conn->state) {
+	case STATE_SENDING_HEADER:
+		if (conn->send_len == 0) {
+			connection_prepare_send_reply_header(conn);
+		}
+		rc = connection_send_data(conn);
+		if (rc < 0) {
+			connection_remove(conn);
+			return;
+		}
+
+		if (conn->send_pos == conn->send_len) {
+			conn->send_pos = 0;
+			conn->send_len = 0;
+			
+			if (conn->res_type == RESOURCE_TYPE_STATIC) {
+				conn->state = STATE_SENDING_DATA;
+			} else if (conn->res_type == RESOURCE_TYPE_DYNAMIC) {
+				conn->state = STATE_ASYNC_ONGOING;
+			}
+		}
+		break;
+
+	case STATE_SENDING_404:
+		if (conn->send_len == 0) {
+			connection_prepare_send_404(conn);
+		}
+		rc = connection_send_data(conn);
+		if (rc < 0) {
+			connection_remove(conn);
+			return;
+		}
+
+		if (conn->send_pos == conn->send_len) {
+			connection_remove(conn);
+			return;
+		}
+		break;
+
+	case STATE_SENDING_DATA:
+		state = connection_send_static(conn);
+		
+		if (state == STATE_CONNECTION_CLOSED) {
+			connection_remove(conn);
+			return;
+		}
+
+		if (state == STATE_DATA_SENT) {
+			connection_remove(conn);
+			return;
+		}
+		break;
+
+	case STATE_ASYNC_ONGOING:
+		rc = connection_send_dynamic(conn);
+		if (rc < 0) {
+			connection_remove(conn);
+			return;
+		}
+		break;
+	
 	default:
 		ERR("Unexpected state\n");
 		exit(1);
@@ -212,6 +399,19 @@ void handle_client(uint32_t event, struct connection *conn)
 	/* TODO: Handle new client. There can be input and output connections.
 	 * Take care of what happened at the end of a connection.
 	 */
+
+	if (event & (EPOLLHUP | EPOLLERR)) {
+		connection_remove(conn);
+		return;
+	}
+
+	if (event & EPOLLIN) {
+		receive_data(conn);
+	}
+
+	if (event & EPOLLOUT) {
+		handle_output(conn);
+	}
 }
 
 int main(void)
