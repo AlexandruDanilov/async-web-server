@@ -22,14 +22,13 @@
 #include "utils/debug.h"
 #include "utils/sock_util.h"
 #include "utils/w_epoll.h"
+#define MAX_EVENTS  128
 
 /* server socket file descriptor */
 static int listenfd;
 
 /* epoll file descriptor */
 static int epollfd;
-
-static io_context_t ctx;
 
 static int aws_on_path_cb(http_parser *p, const char *buf, size_t len)
 {
@@ -88,6 +87,10 @@ struct connection *connection_create(int sockfd)
 	conn->sockfd = sockfd;
 	conn->fd = -1;
 	conn->state = STATE_INITIAL;
+	
+	conn->eventfd = -1;
+	conn->ctx = 0; 
+	
 	return conn;
 }
 
@@ -96,6 +99,31 @@ void connection_start_async_io(struct connection *conn)
 	/* TODO: Start asynchronous operation (read from file).
 	 * Use io_submit(2) & friends for reading data asynchronously.
 	 */
+	if (conn->ctx == 0) {
+		if (io_setup(MAX_EVENTS, &conn->ctx) < 0) {
+			connection_remove(conn); return;
+		}
+	}
+	
+	if (conn->eventfd == -1) {
+		conn->eventfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+		if (conn->eventfd < 0) { connection_remove(conn); return; }
+		w_epoll_add_ptr_in(epollfd, conn->eventfd, conn);
+	}
+
+	size_t bytes_to_read = sizeof(conn->send_buffer);
+	if (conn->file_size - conn->file_pos < bytes_to_read)
+		bytes_to_read = conn->file_size - conn->file_pos;
+
+	io_prep_pread(&conn->iocb, conn->fd, conn->send_buffer, bytes_to_read, conn->file_pos);
+	io_set_eventfd(&conn->iocb, conn->eventfd);
+	conn->piocb[0] = &conn->iocb;
+
+	w_epoll_remove_ptr(epollfd, conn->sockfd, conn);
+
+	if (io_submit(conn->ctx, 1, conn->piocb) < 0) {
+		connection_remove(conn);
+	}
 }
 
 void connection_remove(struct connection *conn)
@@ -109,6 +137,15 @@ void connection_remove(struct connection *conn)
 		close(conn->fd);
 		conn->fd = -1;
 	}
+	if (conn->eventfd != -1) {
+		close(conn->eventfd);
+		conn->eventfd = -1;
+	}
+	if (conn->ctx != 0) {
+		io_destroy(conn->ctx);
+		conn->ctx = 0;
+	}
+
 	conn->state = STATE_CONNECTION_CLOSED;
 	free(conn);
 }
@@ -215,6 +252,29 @@ void connection_complete_async_io(struct connection *conn)
 	/* TODO: Complete asynchronous operation; operation returns successfully.
 	 * Prepare socket for sending.
 	 */
+	struct io_event events[1];
+	uint64_t val;
+	
+	int rc = read(conn->eventfd, &val, sizeof(val));
+	if (rc < 0 && errno != EAGAIN) {
+		connection_remove(conn); return;
+	}
+
+	rc = io_getevents(conn->ctx, 1, 1, events, NULL);
+	if (rc > 0) {
+		size_t bytes_read = events[0].res;
+		
+		ssize_t sent = send(conn->sockfd, conn->send_buffer, bytes_read, 0);
+		if (sent < 0) { connection_remove(conn); return; }
+
+		conn->file_pos += sent;
+
+		if (conn->file_pos == conn->file_size) {
+			connection_remove(conn);
+		} else {
+			connection_start_async_io(conn);
+		}
+	}
 }
 
 int parse_header(struct connection *conn)
@@ -308,6 +368,8 @@ int connection_send_dynamic(struct connection *conn)
 	/* TODO: Read data asynchronously.
 	 * Returns 0 on success and -1 on error.
 	 */
+	conn->state = STATE_ASYNC_ONGOING;
+	connection_start_async_io(conn);
 	return 0;
 }
 
@@ -357,7 +419,7 @@ void handle_output(struct connection *conn)
 				conn->state = STATE_SENDING_DATA;
 				continue; 
 			} else if (conn->res_type == RESOURCE_TYPE_DYNAMIC) {
-				conn->state = STATE_ASYNC_ONGOING;
+				connection_send_dynamic(conn);
 				return;
 			}
 			break;
@@ -390,14 +452,6 @@ void handle_output(struct connection *conn)
 			}
 			return;
 
-		case STATE_ASYNC_ONGOING:
-			rc = connection_send_dynamic(conn);
-			if (rc < 0) {
-				connection_remove(conn);
-				return;
-			}
-			return;
-		
 		default:
 			ERR("Unexpected state\n");
 			exit(1);
@@ -410,6 +464,13 @@ void handle_client(uint32_t event, struct connection *conn)
 	/* TODO: Handle new client. There can be input and output connections.
 	 * Take care of what happened at the end of a connection.
 	 */
+
+	if (conn->state == STATE_ASYNC_ONGOING) {
+		if (event & EPOLLIN) {
+			connection_complete_async_io(conn);
+		}
+		return;
+	}
 
 	if (event & (EPOLLHUP | EPOLLERR)) {
 		connection_remove(conn);
